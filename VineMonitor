@@ -1,0 +1,479 @@
+// ==UserScript==
+// @name         Amazon Vine Encore Monitor
+// @namespace    vine-encore-monitor
+// @version      2.0.0
+// @description  Monitor "Displaying 1–36 of X results" by comparing current to the previous sample (every X seconds). Alert on up/down change. Overlay UI.
+// @match        https://www.amazon.com/vine/vine-items*
+// @grant        GM_addStyle
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_notification
+// @run-at       document-end
+// ==/UserScript==
+
+(function() {
+  'use strict';
+
+  /**********************
+   * --- CONFIG/STATE ---
+   **********************/
+  const S = {
+    k: {
+      lastValue: 'vem_last_value',     // number | null
+      lastTime:  'vem_last_time',      // epoch ms | null
+      direction: 'vem_direction',      // 'up' | 'down'
+      refreshEnabled: 'vem_refresh_enabled',
+      refreshSeconds: 'vem_refresh_seconds',
+      chimeEnabled: 'vem_chime',
+      flashEnabled: 'vem_flash',
+      focusEnabled: 'vem_focus',
+      notifyEnabled: 'vem_notify',
+      minimized: 'vem_minimized'
+    },
+    minSeconds: 3,
+    maxSeconds: 600,
+    refreshTimer: null,
+    flashTimer: null,
+    flashing: false,
+    lastTitle: document.title,
+    lastCount: null,
+    ui: {}
+  };
+
+  /**********************
+   * ------ UTILS -------
+   **********************/
+  const $ = sel => document.querySelector(sel);
+  const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+  function load(key, def) { try { const v = GM_getValue(key); return (v===undefined?def:v); } catch { return def; } }
+  function save(key, val) { try { GM_setValue(key, val); } catch {} }
+  const comma = n => (typeof n === 'number' ? n.toLocaleString('en-US') : String(n));
+
+  // Extract "X" from "Displaying 1-36 of X results"
+  function extractResultsCount() {
+    const regex = /Displaying\s+\d+\s*[-–]\s*\d+\s+of\s+([\d,]+)\s+results/i;
+
+    const nav = $('nav.topPagination');
+    if (nav && nav.parentElement) {
+      const txt = nav.parentElement.textContent.trim();
+      const m = txt.match(regex);
+      if (m) return parseInt(m[1].replace(/,/g, ''), 10);
+    }
+    for (const p of document.querySelectorAll('p')) {
+      const t = p.textContent || '';
+      const m = t.match(regex);
+      if (m) return parseInt(m[1].replace(/,/g, ''), 10);
+    }
+    const all = document.body ? document.body.textContent : '';
+    const m2 = all ? all.match(regex) : null;
+    if (m2) return parseInt(m2[1].replace(/,/g, ''), 10);
+    return null;
+  }
+
+  function logStatus(msg) {
+    if (S.ui.status) {
+      const now = new Date().toLocaleTimeString();
+      S.ui.status.textContent = `[${now}] ${msg}`;
+    }
+  }
+
+  /**********************
+   * --- ATTENTION -----
+   **********************/
+  // Loud banner
+  let bigAlertTimer = null;
+  function showBigAlert(kind, text) {
+    if (!S.ui.bigAlert) return;
+    S.ui.bigAlert.className = '';
+    S.ui.bigAlert.textContent = text;
+    S.ui.bigAlert.classList.add('show', kind); // 'up' | 'down'
+    clearTimeout(bigAlertTimer);
+    bigAlertTimer = setTimeout(() => {
+      S.ui.bigAlert.classList.remove('show');
+    }, 6000);
+  }
+
+  // Favicon/title flashing
+  let faviconInterval = null;
+  let originalFaviconHref = null;
+
+  function getFaviconLinkEl() {
+    let link = document.querySelector('link[rel~="icon"]');
+    if (!link) { link = document.createElement('link'); link.rel = 'icon'; document.head.appendChild(link); }
+    return link;
+  }
+  function createBadgeFavicon() {
+    const link = getFaviconLinkEl();
+    if (!originalFaviconHref) originalFaviconHref = link.href || '';
+    const canvas = document.createElement('canvas');
+    canvas.width = 64; canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#222'; ctx.fillRect(0,0,64,64);
+    ctx.beginPath(); ctx.arc(48, 16, 10, 0, Math.PI*2); ctx.fillStyle = '#ff2b5a'; ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '36px sans-serif'; ctx.fillText('🔔', 8, 46);
+    return canvas.toDataURL('image/png');
+  }
+  function startFaviconBlink() {
+    stopFaviconBlink();
+    const link = getFaviconLinkEl();
+    const badge = createBadgeFavicon();
+    let on = false;
+    faviconInterval = setInterval(() => {
+      on = !on;
+      link.href = on ? badge : (originalFaviconHref || badge);
+    }, 900);
+  }
+  function stopFaviconBlink() {
+    if (faviconInterval) clearInterval(faviconInterval);
+    faviconInterval = null;
+    if (originalFaviconHref) {
+      const link = getFaviconLinkEl();
+      link.href = originalFaviconHref;
+    }
+  }
+
+  function startFlash(message='🔔 Vine updated!') {
+    if (S.flashing) return;
+    S.flashing = true;
+    const baseTitle = document.title;
+    let on = false;
+    startFaviconBlink();
+    S.flashTimer = setInterval(() => {
+      on = !on;
+      document.title = on ? message : baseTitle;
+    }, 900);
+  }
+  function stopFlash() {
+    S.flashing = false;
+    if (S.flashTimer) clearInterval(S.flashTimer);
+    S.flashTimer = null;
+    document.title = S.lastTitle;
+    stopFaviconBlink();
+  }
+
+  // Sound (3 pips for noticeability)
+  const CHIME_URI =
+    'data:audio/wav;base64,UklGRlQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABYAAAACAAACbWF0YQAAABAAAAAAgGZmZmZmZmZmZmZmZmZmZmZmZmY=';
+  function playChime3() {
+    const play = () => { try { const a = new Audio(CHIME_URI); a.volume = 1.0; a.play().catch(()=>{});} catch{} };
+    play(); setTimeout(play, 220); setTimeout(play, 440);
+  }
+
+  function bringToFront() {
+    try { window.focus(); } catch {}
+    try { (typeof unsafeWindow !== 'undefined') && unsafeWindow.focus && unsafeWindow.focus(); } catch {}
+  }
+
+  function notifyDesktop(body='Vine results changed', title='Vine Monitor') {
+    try {
+      GM_notification({
+        title, text: body, timeout: 0, silent: true,
+        onclick: function() { bringToFront(); stopFlash(); stopFaviconBlink(); }
+      });
+    } catch {}
+  }
+
+  /**********************
+   * ---- CORE LOGIC ----
+   **********************/
+  function updateStats(curr, prev) {
+    if (S.ui.current) S.ui.current.textContent = curr === null ? '—' : comma(curr);
+    if (S.ui.previous) S.ui.previous.textContent = prev === null ? '—' : comma(prev);
+    if (S.ui.delta) {
+      if (curr === null || prev === null) {
+        S.ui.delta.textContent = '—';
+      } else {
+        const d = curr - prev;
+        const sign = d > 0 ? '+' : '';
+        S.ui.delta.textContent = `${sign}${comma(d)}`;
+      }
+    }
+  }
+
+  function evaluateAndAlert(curr) {
+    const prev = load(S.k.lastValue, null);
+    updateStats(curr, prev);
+
+    if (curr === null || prev === null) return; // need two points
+
+    const direction = load(S.k.direction, 'up'); // 'up' | 'down'
+    const delta = curr - prev;
+    const trigger = (direction === 'up'   && delta > 0) ||
+                    (direction === 'down' && delta < 0);
+
+    if (!trigger) return;
+
+    const dirText = direction === 'up' ? 'increased' : 'decreased';
+    const message = `Results ${dirText}: ${comma(prev)} → ${comma(curr)} (${delta>0?'+':''}${comma(delta)})`;
+
+    // Visuals + attention
+    showBigAlert(direction === 'up' ? 'up' : 'down', message);
+    if (load(S.k.flashEnabled, true)) startFlash(`Vine: ${comma(curr)} results`);
+    if (load(S.k.notifyEnabled, true)) notifyDesktop(message, 'Vine Monitor');
+    if (load(S.k.chimeEnabled, true)) playChime3();
+    if (load(S.k.focusEnabled, false)) { bringToFront(); setTimeout(bringToFront, 300); }
+
+    logStatus(`Change (${dirText}). ${comma(prev)} → ${comma(curr)}.`);
+  }
+
+  function sampleAndStore() {
+    const n = extractResultsCount();
+    S.lastCount = n;
+    const now = Date.now();
+
+    // Compare to previous, maybe alert
+    evaluateAndAlert(n);
+
+    // Store as the new "previous"
+    if (n !== null) {
+      save(S.k.lastValue, n);
+      save(S.k.lastTime, now);
+    }
+  }
+
+  function startAutoRefresh() {
+    stopAutoRefresh();
+    const seconds = clamp(load(S.k.refreshSeconds, 10), S.minSeconds, S.maxSeconds);
+    S.ui.refreshToggle.checked = true;
+    S.ui.refreshSeconds.value = seconds;
+    logStatus(`Auto-refresh enabled (${seconds}s).`);
+
+    S.refreshTimer = setInterval(() => {
+      // Take a sample before reloading (in case DOM already changed)
+      sampleAndStore();
+      // Small jitter to look less bot-like
+      const jitter = 0.95 + Math.random()*0.1;
+      setTimeout(() => { location.reload(); }, 50 * jitter);
+    }, seconds * 1000);
+  }
+
+  function stopAutoRefresh() {
+    if (S.refreshTimer) clearInterval(S.refreshTimer);
+    S.refreshTimer = null;
+    if (S.ui.refreshToggle) S.ui.refreshToggle.checked = false;
+    logStatus('Auto-refresh disabled.');
+  }
+
+  /**********************
+   * -------- UI --------
+   **********************/
+  function ensureStyles() {
+    GM_addStyle(`
+      #vem_panel {
+        position: fixed; right: 16px; bottom: 16px; z-index: 999999;
+        background: rgba(17,17,17,0.92); color: #eee;
+        font: 13px/1.3 system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+        border: 1px solid rgba(255,255,255,0.15);
+        border-radius: 10px; box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+        width: 320px; overflow: hidden; backdrop-filter: blur(4px);
+      }
+      #vem_header { display:flex; align-items:center; justify-content:space-between;
+        padding:8px 10px; background: rgba(255,255,255,0.08); cursor: move; user-select: none; }
+      #vem_title { font-weight:700; font-size:13px; }
+      #vem_controls { padding:10px; display:grid; grid-template-columns: 1fr 1fr; grid-gap:8px 10px; }
+      #vem_controls label { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+      #vem_controls .full { grid-column: 1 / -1; }
+      #vem_stats { padding:8px 10px; border-top:1px dashed rgba(255,255,255,0.15);
+        display:grid; grid-template-columns: 1fr 1fr; grid-gap:8px; align-items:center; }
+      #vem_stats strong { font-size: 16px; }
+      #vem_footer { padding:8px 10px; background: rgba(255,255,255,0.05); font-size:12px; color:#ccc; }
+      #vem_panel input[type="number"] { width: 90px; padding:2px 6px; background:#111; color:#eee;
+        border:1px solid rgba(255,255,255,0.2); border-radius:6px; }
+      #vem_panel select, #vem_panel button { padding:4px 6px; background:#1c1c1c; color:#eee;
+        border:1px solid rgba(255,255,255,0.2); border-radius:6px; }
+      #vem_panel button:hover { background:#222; }
+      #vem_min_btn { background:transparent; border:0; color:#eee; font-size:16px; cursor:pointer; }
+      #vem_minimized { display:none; padding:8px 10px; }
+      #vem_panel.minimized #vem_controls, #vem_panel.minimized #vem_stats, #vem_panel.minimized #vem_footer { display:none; }
+      #vem_panel.minimized #vem_minimized { display:block; }
+      #vem_status { color:#9ed0ff; grid-column: 1 / -1; }
+      .vem_sep { grid-column: 1 / -1; height:1px; background: rgba(255,255,255,0.1); margin:4px 0; }
+
+      /* Big alert */
+      #vem_big_alert {
+        position: fixed; left: 50%; top: 20px; transform: translateX(-50%);
+        z-index: 1000000; padding: 12px 18px;
+        font: 700 16px system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+        color: #fff; border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.35); display: none;
+      }
+      #vem_big_alert.show { display: block; animation: vemPulse 0.9s ease-in-out infinite; }
+      #vem_big_alert.up   { background: linear-gradient(180deg, #09b358, #048a44); }
+      #vem_big_alert.down { background: linear-gradient(180deg, #ff2b5a, #c8183d); }
+      @keyframes vemPulse { 0%{transform:translateX(-50%) scale(1)} 50%{transform:translateX(-50%) scale(1.04)} 100%{transform:translateX(-50%) scale(1)} }
+    `);
+  }
+
+  function makeUI() {
+    ensureStyles();
+
+    const panel = document.createElement('div');
+    panel.id = 'vem_panel';
+    panel.innerHTML = `
+      <div id="vem_header">
+        <div id="vem_title">Vine Encore Monitor</div>
+        <div><button id="vem_min_btn" title="Minimize/Expand">▁</button></div>
+      </div>
+
+      <div id="vem_minimized">Monitoring overlay (minimized)</div>
+
+      <div id="vem_controls">
+        <label class="full">Direction:
+          <select id="vem_direction">
+            <option value="up">Alert when results INCREASE vs previous</option>
+            <option value="down">Alert when results DECREASE vs previous</option>
+          </select>
+        </label>
+
+        <div class="vem_sep"></div>
+
+        <label><input id="vem_chime" type="checkbox" /> Chime</label>
+        <label><input id="vem_flash" type="checkbox" /> Flash tab</label>
+        <label><input id="vem_focus" type="checkbox" /> Bring to front</label>
+        <label><input id="vem_notify" type="checkbox" /> Desktop note</label>
+
+        <div class="vem_sep"></div>
+
+        <label>Refresh (s):
+          <input id="vem_refresh_seconds" type="number" min="${S.minSeconds}" max="${S.maxSeconds}" step="1" />
+        </label>
+        <label><input id="vem_refresh_toggle" type="checkbox" /> Auto-refresh</label>
+
+        <button id="vem_check_now" class="full">Check now</button>
+        <button id="vem_stop_alerts" class="full">Stop flashing</button>
+
+        <div id="vem_status" class="full">Ready.</div>
+      </div>
+
+      <div id="vem_stats">
+        <div>Current: <strong id="vem_current">—</strong></div>
+        <div>Previous: <strong id="vem_previous">—</strong></div>
+        <div>Δ: <strong id="vem_delta">—</strong></div>
+      </div>
+
+      <div id="vem_footer">
+        Compares current results to the previous sample (about every refresh interval). Keep the interval sane.
+      </div>
+    `;
+    document.body.appendChild(panel);
+
+    // Big alert node
+    const bigAlert = document.createElement('div');
+    bigAlert.id = 'vem_big_alert';
+    document.body.appendChild(bigAlert);
+
+    // refs
+    S.ui = {
+      panel,
+      direction: $('#vem_direction'),
+      chime: $('#vem_chime'),
+      flash: $('#vem_flash'),
+      focus: $('#vem_focus'),
+      notify: $('#vem_notify'),
+      refreshSeconds: $('#vem_refresh_seconds'),
+      refreshToggle: $('#vem_refresh_toggle'),
+      checkNow: $('#vem_check_now'),
+      stopAlerts: $('#vem_stop_alerts'),
+      status: $('#vem_status'),
+      current: $('#vem_current'),
+      previous: $('#vem_previous'),
+      delta: $('#vem_delta'),
+      minBtn: $('#vem_min_btn'),
+      bigAlert
+    };
+
+    // restore
+    S.ui.direction.value = load(S.k.direction, 'up');
+    S.ui.chime.checked = load(S.k.chimeEnabled, true);
+    S.ui.flash.checked = load(S.k.flashEnabled, true);
+    S.ui.focus.checked = load(S.k.focusEnabled, false);
+    S.ui.notify.checked = load(S.k.notifyEnabled, true);
+    S.ui.refreshSeconds.value = clamp(load(S.k.refreshSeconds, 10), S.minSeconds, S.maxSeconds);
+    if (load(S.k.minimized, false)) panel.classList.add('minimized');
+
+    // bindings
+    S.ui.direction.addEventListener('change', () => { save(S.k.direction, S.ui.direction.value); logStatus(`Direction: ${S.ui.direction.value.toUpperCase()}`); });
+    S.ui.chime.addEventListener('change', () => save(S.k.chimeEnabled, S.ui.chime.checked));
+    S.ui.flash.addEventListener('change', () => { save(S.k.flashEnabled, S.ui.flash.checked); if (!S.ui.flash.checked) stopFlash(); });
+    S.ui.focus.addEventListener('change', () => save(S.k.focusEnabled, S.ui.focus.checked));
+    S.ui.notify.addEventListener('change', () => save(S.k.notifyEnabled, S.ui.notify.checked));
+
+    S.ui.refreshSeconds.addEventListener('change', () => {
+      const v = clamp(parseInt(S.ui.refreshSeconds.value, 10) || 10, S.minSeconds, S.maxSeconds);
+      S.ui.refreshSeconds.value = v; save(S.k.refreshSeconds, v);
+      if (S.refreshTimer) startAutoRefresh(); // apply new interval
+      logStatus(`Refresh interval: ${v}s`);
+    });
+
+    S.ui.refreshToggle.addEventListener('change', () => {
+      save(S.k.refreshEnabled, S.ui.refreshToggle.checked);
+      if (S.ui.refreshToggle.checked) startAutoRefresh(); else stopAutoRefresh();
+    });
+
+    S.ui.checkNow.addEventListener('click', () => { sampleAndStore(); logStatus('Manual check complete.'); });
+    S.ui.stopAlerts.addEventListener('click', () => { stopFlash(); logStatus('Stopped flashing.'); });
+    S.ui.minBtn.addEventListener('click', () => { panel.classList.toggle('minimized'); save(S.k.minimized, panel.classList.contains('minimized')); });
+
+    // drag
+    (() => {
+      const header = $('#vem_header');
+      let dragging = false, startX=0,startY=0,startRight=0,startBottom=0;
+      header.addEventListener('mousedown', (e) => {
+        dragging = true; startX = e.clientX; startY = e.clientY;
+        const rect = panel.getBoundingClientRect();
+        startRight = window.innerWidth - rect.right;
+        startBottom = window.innerHeight - rect.bottom;
+        e.preventDefault();
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - startX, dy = e.clientY - startY;
+        panel.style.right = `${Math.max(0, startRight - dx)}px`;
+        panel.style.bottom = `${Math.max(0, startBottom - dy)}px`;
+      });
+      window.addEventListener('mouseup', () => dragging = false);
+    })();
+  }
+
+  /**********************
+   * ------ STARTUP -----
+   **********************/
+  function init() {
+    makeUI();
+
+    // Initial read + stats
+    const curr = extractResultsCount();
+    S.lastCount = curr;
+    const prev = load(S.k.lastValue, null);
+    updateStats(curr, prev);
+    if (curr !== null) {
+      logStatus(`Found current count: ${comma(curr)}.`);
+    } else {
+      logStatus('Could not locate results count yet.');
+    }
+
+    // React to dynamic DOM updates too
+    const mo = new MutationObserver(() => {
+      const now = extractResultsCount();
+      if (now !== null && now !== S.lastCount) {
+        S.lastCount = now;
+        evaluateAndAlert(now);
+        // update previous sample to the latest observed in-page change, so next diff is against this one
+        save(S.k.lastValue, now);
+        save(S.k.lastTime, Date.now());
+        updateStats(now, load(S.k.lastValue, null)); // shows now vs. (now) — delta will be 0 right after store
+      }
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+
+    // Stop flashing when tab becomes visible
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && S.flashing) stopFlash();
+      if (!document.hidden) stopFaviconBlink();
+    });
+
+    // Auto-refresh if saved
+    if (load(S.k.refreshEnabled, false)) startAutoRefresh();
+  }
+
+  init();
+})();
